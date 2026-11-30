@@ -1,0 +1,18 @@
+# relay-tunnel.yml - the public edge for the Sajilo relay.
+#
+# The relay itself is untouched: it stays bound to 127.0.0.1:43915 and stays
+# open (auth=open), so every local client keeps working exactly as before.
+# This tunnel is the only way in from outside.
+#
+# /relay-health is refused at the edge: it lists the leg ports and the pid,
+# and this hostname has no other gate in front of it.
+tunnel: 13a9b09b-7873-462a-99c2-6f712ba43784
+credentials-file: "C:\\Users\\Arun\\.cloudflared\\13a9b09b-7873-462a-99c2-6f712ba43784.json"
+
+ingress:
+  - hostname: relay.sajilokhata.app
+    path: ^/relay-health
+    service: http_status:404
+  - hostname: relay.sajilokhata.app
+    service: http://127.0.0.1:43915
+  - service: http_status:404

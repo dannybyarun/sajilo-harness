@@ -109,7 +109,7 @@ const PORT = Number(env("RELAY_PORT") ?? 43915)
 // A build marker. The doctor reads it to tell which relay wrote the log, and
 // judges only what THIS build did - the log also holds the history of
 // earlier builds, and an old rotation must not fail today's check.
-const BUILD = "json-mode-2026-11-18.7"
+const BUILD = "json-mode-2026-11-30.1"
 // Where the relay listens. 127.0.0.1 keeps it on this machine (other local
 // agents can still use it). Set it to 0.0.0.0 to serve other machines - but
 // then a token is REQUIRED, because the relay spends the account's quota.
@@ -949,6 +949,17 @@ const callerJsonWants = new WeakMap<Request, boolean>()
 // relay falls back to it when a request carries no model at all.
 const DEFAULT_MODEL = "deepseek-v4.1-flash-free"
 
+// Keep rotating, never wait (module scope: the value is read by the request
+// spin AND by the shared 503 answer below it).
+//
+// The rule for this instance (Nov 24 2026): a drained bucket is answered with
+// ANOTHER bucket, not with the gateway's clock. So neither a "shared" refill
+// time nor a multi-hour Retry-After stops the rotation - the tunnels keep
+// being re-registered (a new WARP account, a new exit IP, a new bucket) until
+// one of them serves. RELAY_KEEP_ROTATING=0 restores the wait-it-out
+// behaviour.
+const KEEP_ROTATING = env("RELAY_KEEP_ROTATING") !== "0"
+
 /**
  * The catalogue served to clients. Only the free pool: the gateway lists 85
  * models but the paid ones cannot be used with the free quota, and a client
@@ -1312,6 +1323,13 @@ let identityMintInFlight: Promise<ResetResult> | null = null
 const pendingRotations = new Map<Egress, Promise<boolean>>()
 let rotationChain: Promise<unknown> = Promise.resolve()
 
+// Is the free window empty right now? Set by a quota 429, cleared by the next
+// 200. While it is set, the tunnels are re-registered in the background even
+// when no request is in flight (see startKeepRotating) - so a caller's retry
+// always lands on a bucket that was minted seconds ago instead of one that
+// says "come back in seven hours".
+let quotaDrought = false
+
 function rotateLeg(leg: Egress, reason: string): Promise<boolean> {
   const running = pendingRotations.get(leg)
   if (running) return running
@@ -1590,6 +1608,26 @@ function retryAfterSeconds(value: string | null): number {
     return Math.max(0, Math.round((when - Date.now()) / 1000))
   }
   return 0
+}
+
+/**
+ * The refill time out of a 429 BODY, for when the gateway sent no Retry-After
+ * header. The free pool says it in prose:
+ *
+ *   FreeUsageLimitError: Free usage limit reached ... (the window refills in 24385s)
+ *
+ * Measured on Nov 21: every leg (the shared app, three tunnels, the direct
+ * egress) answered exactly like that and none of them carried the header.
+ * Reading only the header left `drainedRefills` empty, so the "shared window"
+ * test could never fire and the relay rotated forever against a window that
+ * rotation cannot move.
+ */
+export function refillSecondsFromBody(body: string): number {
+  if (!body) return 0
+  const m = body.match(/refills?\s+in\s+(\d+(?:\.\d+)?)\s*s(?:ec(?:onds?)?)?\b/i)
+  if (!m) return 0
+  const n = Number(m[1])
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0
 }
 
 // ---- egress mode ----------------------------------------------------------
@@ -2103,8 +2141,32 @@ async function checkWorkingLegs(timeoutMs = 6_000): Promise<void> {
  */
 const spentLegs = new Map<Egress, number>()
 
+/**
+ * How long a bucket stays out of the ladder after it says "drained".
+ *
+ * A flat 30 s floor is not enough. When the window is shared, a rotation lands
+ * on another drained bucket every time, and the floor turns one empty window
+ * into a storm of 429s (measured Nov 21: 281 429s in 15 minutes, 42 refills,
+ * 9 served). The wait therefore doubles per consecutive drain: 30 s, 2 min,
+ * 8 min, then the 30 min ceiling. Any answer through the leg puts it back at
+ * the bottom (noteLegServed), so a real recovery is never punished.
+ */
+export function drainBackoffMs(strikes: number): number {
+  return Math.min(30 * 60_000, 30_000 * 4 ** Math.max(0, strikes - 1))
+}
+
+// Consecutive drains per leg. Deliberately NOT cleared by spentLegs.clear():
+// that call restarts the ladder, not the history of a window that stayed shut.
+const legDrainStrikes = new Map<Egress, number>()
+
 function markLegSpent(leg: Egress, refillInSeconds: number): void {
-  const wait = Math.min(Math.max(refillInSeconds, 30) * 1000, 6 * 60 * 60 * 1000)
+  const strikes = (legDrainStrikes.get(leg) ?? 0) + 1
+  legDrainStrikes.set(leg, strikes)
+  const clock = refillInSeconds > 0 ? refillInSeconds * 1000 : 0
+  const wait = Math.min(
+    Math.max(clock, drainBackoffMs(strikes), 30_000),
+    6 * 60 * 60 * 1000,
+  )
   spentLegs.set(leg, Date.now() + wait)
 }
 
@@ -2166,6 +2228,23 @@ interface EgressLeg {
  * the launcher knows which port each slot ended up on (a port can move when
  * something else already holds it), and it hands the relay the list.
  */
+/**
+ * The slot a leg owns, from the env value that names it.
+ *
+ * "" is NOT slot 0. An unset value and an empty one both mean "this leg is
+ * not a tunnel of ours", but `Number("")` is 0, and that turned the shared
+ * python shim on port 40000 into slot 0 - so a repair rotated somebody else's
+ * tunnel (seen Nov 21: EGRESS-DOWN the proxy egress ... rotating its slot).
+ * Only a real number names a slot.
+ */
+export function ownedSlot(raw: string | undefined): number | null {
+  if (raw === undefined) return null
+  const trimmed = raw.trim()
+  if (trimmed === "") return null
+  const n = Number(trimmed)
+  return Number.isFinite(n) ? n : null
+}
+
 function instanceTunnelLegs(): EgressLeg[] {
   const legs: EgressLeg[] = []
   const alt = env("RELAY_PROXY_ALT")
@@ -2175,12 +2254,12 @@ function instanceTunnelLegs(): EgressLeg[] {
     // shared WARP app), and rotating it with the instance's own rotator would
     // move a bucket nobody is riding.
     const raw = env("RELAY_PROXY_ALT_SLOT")
-    const slot = raw === undefined ? NaN : Number(raw)
+    const slot = ownedSlot(raw)
     legs.push({
       name: "alt",
       proxy: alt,
-      slot: Number.isFinite(slot) ? slot : null,
-      owned: Number.isFinite(slot),
+      slot,
+      owned: slot !== null,
     })
   }
   const more = (env("RELAY_PROXY_ALTS") ?? "")
@@ -2189,11 +2268,11 @@ function instanceTunnelLegs(): EgressLeg[] {
     .filter(Boolean)
   const slots = (env("RELAY_PROXY_ALT_SLOTS") ?? "").split(",").map((s) => s.trim())
   more.forEach((proxy, i) => {
-    const slot = Number(slots[i] ?? i + 1)
+    const slot = ownedSlot(slots[i]) ?? i + 1
     legs.push({
       name: `alt${i + 2}`,
       proxy,
-      slot: Number.isFinite(slot) ? slot : i + 1,
+      slot,
       owned: true,
     })
   })
@@ -2203,12 +2282,12 @@ function instanceTunnelLegs(): EgressLeg[] {
   const reserve = env("RELAY_PROXY_RESERVE")
   if (reserve) {
     const raw = env("RELAY_PROXY_RESERVE_SLOT")
-    const slot = raw === undefined ? NaN : Number(raw)
+    const slot = ownedSlot(raw)
     legs.push({
       name: "reserve",
       proxy: reserve,
-      slot: Number.isFinite(slot) ? slot : null,
-      owned: Number.isFinite(slot),
+      slot,
+      owned: slot !== null,
       reserve: true,
     })
   }
@@ -2246,12 +2325,12 @@ function egressLegs(): EgressLeg[] {
     // without it, the primary is this instance's OWN tunnel - and the relay
     // has to know that, or a reset would rotate somebody else's tunnel.
     const raw = env("RELAY_PROXY_SLOT")
-    const slot = raw === undefined ? NaN : Number(raw)
+    const slot = ownedSlot(raw)
     legs.push({
       name: "proxy",
       proxy: primary,
-      slot: Number.isFinite(slot) ? slot : null,
-      owned: Number.isFinite(slot),
+      slot,
+      owned: slot !== null,
     })
   }
   legs.push(...instanceTunnelLegs())
@@ -2650,6 +2729,8 @@ let watchdogTimer: ReturnType<typeof setInterval> | null = null
 // longer loaded. globalThis survives the reload, so the new instance takes the
 // old timer over instead of adding another.
 const WATCHDOG_SLOT = "__sajiloRelayWatchdogTimer"
+// The same reload-proof slot for the keep-rotating loop.
+const KEEP_ROTATING_SLOT = "__sajiloRelayKeepRotatingTimer"
 
 function stopWatchdog(): void {
   if (!watchdogTimer) return
@@ -2743,10 +2824,14 @@ function startServer(): void {
           255,
           Math.max(
             60,
+            // ...and a margin ABOVE the ceiling. Setting the idle time to
+            // exactly the ceiling closed the socket in the same second the
+            // relay tried to answer, and the caller saw "ECONNRESET" instead
+            // of the retryable 503. 10 s of headroom is enough to write it.
             Math.ceil(
               Number(env("RELAY_KEEP_WORKING_MS") ?? env("RELAY_SPIN_BUDGET_MS") ?? 240_000) /
                 1000,
-            ),
+            ) + 10,
           ),
         ),
         maxRequestBodySize: 64 * 1024 * 1024,
@@ -2801,6 +2886,21 @@ function startServer(): void {
             // The tunnels that are being refilled right now (a new WARP
             // account, a new exit IP, a fresh bucket).
             refilling: [...pendingRotations.keys()],
+            // The background hunter's last real answer per leg. This is the
+            // "is the backup actually able to serve" line - a trace probe
+            // proves a tunnel carries traffic, only a completion proves the
+            // bucket has room, and this is that completion.
+            hunt: [...huntResults.entries()].map(([leg, r]) => ({
+              leg,
+              status: r.status,
+              ok: r.ok,
+              refillIn: r.refillIn,
+              note: r.note ?? null,
+              ageSeconds: Math.round((Date.now() - r.at) / 1000),
+            })),
+            // The free window is empty and the tunnels are being churned in
+            // the background until one serves (RELAY_KEEP_ROTATING).
+            rotating: quotaDrought,
             // The reserve: the leg held out of the ladder so its bucket is
             // never spent. It is brought in the moment a working leg is
             // drained.
@@ -2828,8 +2928,12 @@ function startServer(): void {
               .filter(Boolean),
           })
         }
-        // A token, when set, is required on everything but the health probe.
-        if (TOKEN && url.pathname !== "/relay-health") {
+        // A token, when set, is required on everything. The health probe is
+        // exempt only for direct local callers: anything arriving through a
+        // Cloudflare tunnel carries cf-* headers, and that payload lists leg
+        // ports and the pid, so it is held to the same token as the rest.
+        const viaTunnel = Boolean(req.headers.get("cf-connecting-ip") ?? req.headers.get("cf-ray"))
+        if (TOKEN && (url.pathname !== "/relay-health" || viaTunnel)) {
           const got = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "")
           if (got !== TOKEN) {
             return Response.json({ error: "unauthorized" }, { status: 401 })
@@ -2990,6 +3094,28 @@ function startServer(): void {
         }
         const headers = buildHeaders()
 
+        // A PINNED PROBE. The background hunter (startLegHunt) asks this same
+        // endpoint to exercise ONE leg, and gets exactly this handler's headers
+        // and transformed body - so the probe is the same traffic the gateway
+        // meters. A hand-built request is not: the gateway drops it at the
+        // socket (ECONNRESET), which reads as "leg broken" and would rotate a
+        // healthy tunnel.
+        const probeLeg = req.headers.get("x-sajilo-probe-leg")
+        if (isChat && probeLeg && egressLegByName(probeLeg as Egress)) {
+          const pinned = await fetchUpstream(
+            target,
+            {
+              method: "POST",
+              headers,
+              body: transformed,
+              // @ts-expect-error bun extension: keep the SSE pipe alive
+              duplex: "half",
+            },
+            probeLeg as Egress,
+          )
+          return pinned
+        }
+
         // Spin loop: transparent model rotation + backoff + optional identity
         // rotation. Only for chat/completions; everything else stays 1:1.
         let upstream: Response | null = null
@@ -3094,7 +3220,24 @@ function startServer(): void {
           const LONG_WAIT_MAX_SECONDS = Number(
             env("RELAY_LONG_WAIT_MAX_SECONDS") ?? 600,
           )
+          // Keep-rotating, never wait. See the module-level KEEP_ROTATING:
+          // the rule is that a drained bucket is answered with another
+          // bucket, not with the gateway's clock.
           const spinStarted = Date.now()
+          // Keep-rotating also means "do not park the caller". The rotation
+          // continues in the background, so the request only needs to hold
+          // long enough for one rotation to land and be tried; holding the
+          // socket for the full four minutes just gives the caller time to
+          // time out (that is the ECONNRESET the harness shows).
+          const ROTATE_HOLD_MS = Math.max(
+            10_000,
+            Number(env("RELAY_KEEP_ROTATING_HOLD_SECONDS") ?? 45) * 1000,
+          )
+          // The ceiling actually used by this request: the full budget
+          // normally, the short hold while keep-rotating.
+          const spinCeiling = KEEP_ROTATING
+            ? Math.min(KEEP_WORKING_MS, ROTATE_HOLD_MS)
+            : KEEP_WORKING_MS
           let fetchErrors = 0
           let resets = 0
           // How many times this request has waited out a refill. A wait is
@@ -3104,6 +3247,9 @@ function startServer(): void {
           // wait. (Before this, a gateway that keeps saying "2s" could keep
           // the request waiting forever, on the same drained bucket.)
           let shortWaits = 0
+          // The "shared window" line is worth saying once per request, not on
+          // every pass through the rotation ladder.
+          let sharedWindowTold = false
           // The two legs of a reset, per request: the egress (fast) and the
           // identity (slow). The egress is tried first and the identity runs
           // alongside it, so the caller retries the SAME model within seconds
@@ -3142,11 +3288,14 @@ function startServer(): void {
           // the window that comes back is the old window.
           let mintChanged = false
           outer: while (true) {
-            if (Date.now() - spinStarted > KEEP_WORKING_MS) {
+            if (
+              Date.now() - spinStarted >
+              (KEEP_ROTATING ? Math.min(KEEP_WORKING_MS, ROTATE_HOLD_MS) : KEEP_WORKING_MS)
+            ) {
               // A reset that is still landing would give this request a fresh
               // identity to retry against, so give it a bounded moment - but
               // not an open-ended wait.
-              if (resetInFlight && Date.now() - spinStarted < KEEP_WORKING_MS + 30_000) {
+              if (resetInFlight && Date.now() - spinStarted < spinCeiling + 30_000) {
                 logActivity(
                   `[${new Date().toISOString()}] SPIN ceiling reached while a reset is in flight - waiting for it`,
                 )
@@ -3154,7 +3303,7 @@ function startServer(): void {
                 continue
               }
               logActivity(
-                `[${new Date().toISOString()}] SPIN ceiling reached (${KEEP_WORKING_MS}ms) after ${resets} reset(s) - answering with a retryable 503`,
+                `[${new Date().toISOString()}] SPIN ceiling reached (${spinCeiling}ms) after ${resets} reset(s) - answering with a retryable 503`,
               )
               break outer
             }
@@ -3263,6 +3412,15 @@ function startServer(): void {
               logActivity(
                 `[${new Date().toISOString()}] SERVED ${wanted} (${how})`,
               )
+              // The window is open again: the background rotation stops, and
+              // the next drought starts its backoff from the bottom. The leg
+              // that answered has room too, so its drain strikes go with it -
+              // noteLegServed() is NOT the place for that: it fires on any
+              // answer, and a 429 also answers.
+              quotaDrought = false
+              droughtRotations = 0
+              nextDroughtRotationAt = 0
+              legDrainStrikes.delete(lastEgress)
               break outer
             }
             const errBody = await resp.text().catch(() => "<unreadable>")
@@ -3272,8 +3430,15 @@ function startServer(): void {
             // is what decides the cure: a window that refills in seconds is
             // worth waiting out, a window that refills in hours is worth a
             // fresh identity instead.
+            //
+            // The free pool usually sends the clock in the BODY, not the
+            // header ("... the window refills in 24385s"), so that is read
+            // too. Without it every leg looked like "no clock at all": the
+            // shared-window test below never had two values to compare, and
+            // the relay kept rotating a window that was shared account-wide.
             const retryAfter = resp.headers.get("retry-after")
-            const refillIn = retryAfterSeconds(retryAfter)
+            const refillIn = retryAfterSeconds(retryAfter) || refillSecondsFromBody(errBody)
+            // The header is the authoritative clock; the body is a fallback.
             if (refillIn > 0) {
               // Keep the EARLIEST refill, not the last one. The caller is told
               // when to come back, and what matters is when the NEXT model
@@ -3297,7 +3462,10 @@ function startServer(): void {
                 break outer
               }
               if (refillIn > 0) drainedRefills.set(lastEgress, refillIn)
-              const remaining = KEEP_WORKING_MS - (Date.now() - spinStarted)
+              // The window is empty: the background rotation starts (and keeps
+              // going until a request serves).
+              quotaDrought = true
+              const remaining = spinCeiling - (Date.now() - spinStarted)
               if (remaining <= 0) break outer
               // The gateway told us when the window refills. If that is soon
               // enough to fit in what is left of the ceiling, waiting it out
@@ -3338,9 +3506,15 @@ function startServer(): void {
               const sharedWindow =
                 refills.length >= 2 && refills.every((v) => Math.abs(v - refills[0]) <= 120)
               if (sharedWindow && !(shortWait && shortWaits < 1)) {
-                logActivity(
-                  `[${new Date().toISOString()}] SPIN 429 on ${wanted}: every bucket reports the SAME refill time (${refills[0]}s) - the window is shared, not per tunnel, so no rotation can move it`,
-                )
+                if (!sharedWindowTold) {
+                  sharedWindowTold = true
+                  logActivity(
+                    `[${new Date().toISOString()}] SPIN 429 on ${wanted}: every bucket reports the SAME refill time (${refills[0]}s)` +
+                      (KEEP_ROTATING
+                        ? " - rotating anyway: a re-registration is a new account on a new exit IP, and that is worth trying before the window is believed"
+                        : " - the window is shared, not per tunnel, so no rotation can move it"),
+                  )
+                }
                 // Another free model may have its own window, so try it before
                 // answering - and if it does not, the answer is the gateway's
                 // clock, which is the truth.
@@ -3352,17 +3526,25 @@ function startServer(): void {
                   shortWaits = 0
                   rotatedLegs.clear()
                   drainedRefills.clear()
+                  sharedWindowTold = false
                   logActivity(
                     `[${new Date().toISOString()}] SPIN 429 on ${originModel}: the window is shared - falling back to ${wanted}`,
                   )
                   continue
                 }
-                logActivity(
-                  `[${new Date().toISOString()}] SPIN 429 on ${wanted}: the window is shared by every bucket and no model can be served - answering with the gateway's own clock (${refills[0]}s) instead of spinning`,
-                )
-                break outer
+                if (!KEEP_ROTATING) {
+                  logActivity(
+                    `[${new Date().toISOString()}] SPIN 429 on ${wanted}: the window is shared by every bucket and no model can be served - answering with the gateway's own clock (${refills[0]}s) instead of spinning`,
+                  )
+                  break outer
+                }
+                // Fall through: the rotation below is the cure here, not the
+                // gateway's clock.
               }
-              if (shortWait && shortWaits < 1) {
+              // With keep-rotating on, even a short wait is skipped: a
+              // re-registration is faster than the window the gateway is
+              // counting down, and the caller is waiting on the line.
+              if (!KEEP_ROTATING && shortWait && shortWaits < 1) {
                 shortWaits++
                 logActivity(
                   `[${new Date().toISOString()}] SPIN 429 on ${wanted}: the window refills in ${refillIn}s - waiting it out (no reset)`,
@@ -3428,6 +3610,31 @@ function startServer(): void {
                 // Every bucket this instance has is drained, every refill has
                 // landed and the identity is fresh: now - and only now - the
                 // model really is spent for every bucket we have.
+                if (KEEP_ROTATING) {
+                  // ...so the ladder starts over. "Spent for every bucket" is
+                  // only true of the buckets that exist RIGHT NOW; another
+                  // registration is another account on another exit IP, and
+                  // that is the whole point. Clear the quarantine and rotate
+                  // again until one of them answers.
+                  rotatedLegs.clear()
+                  spentLegs.clear()
+                  // Half a reset is not a reset: the quota is metered per
+                  // session/project identity as well as per exit IP, so the
+                  // identity is re-minted between rotation cycles too (at
+                  // most one every two minutes - a mint is a real opencode
+                  // run, 30-90 s).
+                  if (Date.now() - lastKeepMintAt > 120_000 && !identityMintInFlight) {
+                    lastKeepMintAt = Date.now()
+                    logActivity(
+                      `[${new Date().toISOString()}] KEEP-MINT a fresh identity while the rotation cycle restarts`,
+                    )
+                    void mintIdentity(`429-${wanted}`).catch(() => {})
+                  }
+                  logActivity(
+                    `[${new Date().toISOString()}] SPIN 429 on ${wanted}: every bucket is drained again - starting another rotation cycle (${resets} reset(s) so far)`,
+                  )
+                  continue
+                }
                 if (longWait) {
                   logActivity(
                     `[${new Date().toISOString()}] SPIN 429 on ${wanted}: the window refills in ${refillIn}s - waiting it out`,
@@ -3552,7 +3759,7 @@ function startServer(): void {
               // 5xx / 402: a transient server-side problem. Back off a moment
               // and retry the SAME model - the model is not the problem, and
               // the caller's request shape is unchanged.
-              const remaining = KEEP_WORKING_MS - (Date.now() - spinStarted)
+              const remaining = spinCeiling - (Date.now() - spinStarted)
               if (remaining <= 0) break outer
               await Bun.sleep(Math.min(2_000, remaining))
               continue
@@ -3631,17 +3838,27 @@ function startServer(): void {
               // done and it still does not work, the window really is empty
               // and the gateway's own time is the right answer.
               const resetPending = resetInFlight !== null
-              const refill = nextRefillIn > 0 ? Math.min(nextRefillIn, 3600) : 5
-              const retryIn = resetPending ? Math.min(refill, 30) : refill
+              // Keep-rotating: the caller is never told to sit out the
+              // gateway's whole window (it said 7+ hours). The tunnels are
+              // being re-registered in the background, so the retry comes back
+              // in seconds and lands on whatever bucket was minted last.
+              const busyRetry = Math.max(1, Number(env("RELAY_BUSY_RETRY_SECONDS") ?? 5) || 5)
+              const refill = KEEP_ROTATING
+                ? busyRetry
+                : nextRefillIn > 0
+                  ? Math.min(nextRefillIn, 3600)
+                  : 5
+              const retryIn = KEEP_ROTATING || resetPending ? Math.min(refill, 30) : refill
               headers.set("retry-after", String(retryIn))
               if (requestedModel) headers.set("x-sajilo-model", requestedModel)
               logActivity(
-                `[${new Date().toISOString()}] ANSWER 503 (the 429 is not passed on: the limit is being reset${resetPending ? " and a reset is still in flight" : ""}, and the caller is asked to retry in ${retryIn}s)`,
+                `[${new Date().toISOString()}] ANSWER 503 (the 429 is not passed on: the limit is being reset${resetPending ? " and a reset is still in flight" : ""}, and the caller is asked to retry in ${retryIn}s${KEEP_ROTATING ? " - the tunnels keep rotating meanwhile" : ""})`,
               )
               return new Response(
                 JSON.stringify({
-                  error:
-                    "sajilo-relay: the free window is being re-established - retry when it says",
+                  error: KEEP_ROTATING
+                    ? "sajilo-relay: still rotating egresses - retrying"
+                    : "sajilo-relay: the free window is being re-established - retry when it says",
                   retry: true,
                   retryAfterSeconds: retryIn,
                   model: requestedModel,
@@ -3921,7 +4138,12 @@ export function mergeRuntimeConfig(port: number): void {
     [providerId]: {
       npm: "@ai-sdk/openai-compatible",
       name: providerName,
-      options: { baseURL: `http://127.0.0.1:${port}/openai/v1` },
+      // With a token set the relay 401s everything but /relay-health, so the
+      // provider written here must carry the key or every local client breaks.
+      options: {
+        baseURL: `http://127.0.0.1:${port}/openai/v1`,
+        ...(TOKEN ? { apiKey: TOKEN } : {}),
+      },
       models,
     },
   }
@@ -3954,6 +4176,228 @@ function readModelPin(): string {
   return DEFAULT_MODEL
 }
 
+// ---- keep rotating: a drained ladder is churned, not sat out ---------------
+// The request path already rotates inside its spin window, but between
+// retries (the client backs off, or it is simply idle) nothing used to move.
+// While a quota drought is in force - a 429 that said the free window is
+// empty, not cleared by a 200 since - this rotates the oldest tunnel every
+// RELAY_KEEP_ROTATING_MS, so "come back in 27206s" is answered with "here is
+// another account on another exit IP" every few seconds instead.
+//
+// Cost: a usque re-registration (seconds, no usage) per tick. It stops dead
+// the moment a request is served.
+let keepRotatingTimer: ReturnType<typeof setInterval> | null = null
+// How many background rotations have run, and when the identity was last
+// minted. The mint is the SLOW half of a reset (a real opencode run, 30-90 s),
+// so it runs between rotations - not on every one.
+let keepRotatingTicks = 0
+let lastKeepMintAt = 0
+// Consecutive background rotations that did not produce a serve. Each one
+// widens the gap before the next: a window that survives a rotation cycle is
+// unlikely to yield to a faster cycle, and Nov 21 showed what "rotate every
+// 10 s regardless" costs (281 429s in 15 minutes). Reset by any 200.
+let droughtRotations = 0
+let nextDroughtRotationAt = 0
+
+// --- the background leg hunter ---------------------------------------------
+//
+// startKeepRotating (below) is REACTIVE: it only runs once a 429 has already
+// landed, and it repairs the bucket the request is riding. This is the other
+// direction - while one leg serves, the others are probed with a real (tiny)
+// completion, so a drained backup is found and re-registered BEFORE it is
+// needed, not on the request that discovers it.
+//
+// A probe is a real request. The gateway publishes no remaining-quota header
+// (a 200 carries only x-opencode-log-id and x-zen-model), so "does this bucket
+// still have room" can only be answered by spending one request from it. That
+// is the price of a verified spare, and it is why the cadence is a knob:
+// RELAY_HUNT_MS=0 turns it off, 300000 is five minutes.
+const HUNT_MS = Math.max(60_000, Number(env("RELAY_HUNT_MS") ?? 300_000) || 300_000)
+const HUNT_MODEL = env("RELAY_HUNT_MODEL") ?? "deepseek-v4.1-flash-free"
+
+type HuntResult = { at: number; status: number; ok: boolean; refillIn: number; note?: string }
+const huntResults = new Map<Egress, HuntResult>()
+
+async function probeQuota(leg: Egress): Promise<HuntResult> {
+  const at = Date.now()
+  try {
+    // Through this relay's own endpoint, pinned to one leg. That reuses the
+    // handler's real headers and body transform, which a hand-built request
+    // cannot reproduce: the gateway answers those with a dropped socket, and
+    // a dropped socket is indistinguishable from a broken tunnel.
+    const resp = await fetch(`http://127.0.0.1:${PORT}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-sajilo-probe-leg": leg,
+        // The relay 401s everything but /relay-health when a token is set -
+        // and this probe is a caller like any other, so it has to carry it.
+        ...(TOKEN ? { authorization: `Bearer ${TOKEN}` } : {}),
+      },
+      body: JSON.stringify({
+        model: HUNT_MODEL,
+        messages: [{ role: "user", content: "ping" }],
+        max_tokens: 1,
+        stream: true,
+      }),
+      signal: AbortSignal.timeout(60_000),
+    })
+    const status = resp.status
+    let refillIn = 0
+    if (status === 429) {
+      // Same two places as the request path: the header first, the prose in
+      // the body when the header is missing.
+      refillIn = retryAfterSeconds(resp.headers.get("retry-after"))
+      if (!refillIn) {
+        const text = await resp.text().catch(() => "")
+        refillIn = refillSecondsFromBody(text)
+      }
+    } else {
+      try {
+        await resp.body?.cancel()
+      } catch {
+        /* ignore */
+      }
+    }
+    return { at, status, ok: status === 200, refillIn }
+  } catch (e) {
+    return { at, status: 0, ok: false, refillIn: 0, note: String(e).slice(0, 160) }
+  }
+}
+
+let huntTimer: ReturnType<typeof setInterval> | null = null
+let huntCursor = 0
+
+function startLegHunt(): void {
+  if (huntTimer) return
+  if (env("RELAY_HUNT_MS") === "0") {
+    logActivity(`[${new Date().toISOString()}] HUNT off (RELAY_HUNT_MS=0)`)
+    return
+  }
+  logActivity(
+    `[${new Date().toISOString()}] HUNT armed: one leg verified every ${Math.round(HUNT_MS / 1000)}s`,
+  )
+  const tick = async () => {
+    // A real drought belongs to the reactive hunter: it is already rotating,
+    // and probing an empty window only spends requests to learn nothing.
+    if (quotaDrought) return
+    // ONE leg per tick, round robin. Probing all four every tick would cost
+    // four times as much for the same information: at a 5 minute tick this
+    // way every leg is still re-verified every ~20 minutes, for 12 requests
+    // per six-hour window instead of 288 - and those requests come out of the
+    // very buckets the hunter is trying to keep full.
+    const legs = egressLegs().filter(
+      (l) => l.owned && !pendingRotations.has(l.name) && !isLegSpent(l.name),
+    )
+    if (legs.length === 0) return
+    const leg = legs[huntCursor++ % legs.length]
+    const before = huntResults.get(leg.name)
+    const r = await probeQuota(leg.name)
+    huntResults.set(leg.name, r)
+    if (r.ok) {
+      // A completion proves room, not just reachability: the backoff for this
+      // bucket starts over.
+      legDrainStrikes.delete(leg.name)
+      if (!before) {
+        logActivity(
+          `[${new Date().toISOString()}] HUNT the ${leg.name} leg verified serving (HTTP 200) - it has room`,
+        )
+      } else if (!before.ok) {
+        logActivity(
+          `[${new Date().toISOString()}] HUNT the ${leg.name} leg answers again (HTTP 200) - it has room`,
+        )
+      }
+      return
+    }
+    if (r.status === 429) {
+      logActivity(
+        `[${new Date().toISOString()}] HUNT the ${leg.name} leg is drained (429, refills in ${r.refillIn}s) - rotating it now, before it is needed`,
+      )
+      markLegSpent(leg.name, r.refillIn)
+      refillSpentLeg(leg.name)
+      // The tunnel was just replaced, so that 429 belonged to an exit IP that
+      // is gone. The leg is unknown now, not drained - leaving the old result
+      // here would show a healthy backup as dead for a whole round-robin cycle.
+      huntResults.set(leg.name, {
+        at: Date.now(),
+        status: 0,
+        ok: false,
+        refillIn: 0,
+        note: "rotated - not yet re-probed",
+      })
+      return
+    }
+    logActivity(
+      `[${new Date().toISOString()}] HUNT the ${leg.name} leg failed (${r.note ?? `HTTP ${r.status}`})`,
+    )
+  }
+  huntTimer = setInterval(() => void tick(), HUNT_MS)
+  unrefTimer(huntTimer)
+}
+
+function startKeepRotating(): void {
+  if (keepRotatingTimer) return
+  if (env("RELAY_KEEP_ROTATING") === "0") return
+  // Take over the timer a previous build left behind, the same way the
+  // watchdog does, so a plugin reload replaces it instead of stacking one.
+  const slot = globalThis as Record<string, unknown>
+  const previous = slot[KEEP_ROTATING_SLOT] as ReturnType<typeof setInterval> | undefined
+  if (previous) clearInterval(previous)
+  const every = Math.max(5_000, Number(env("RELAY_KEEP_ROTATING_MS") ?? 20_000) || 20_000)
+  const tick = () => {
+    if (!quotaDrought) return
+    // Wide enough apart once rotation has proved useless for a while. The
+    // timer still ticks at RELAY_KEEP_ROTATING_MS - this only decides
+    // whether THIS tick is allowed to rotate anything.
+    if (Date.now() < nextDroughtRotationAt) return
+    // The mint is checked BEFORE the rotation guard: refills are almost always
+    // in flight while requests are spinning, and behind that guard the mint
+    // would never run at all.
+    keepRotatingTicks++
+    // A quota bucket is an exit IP AND a session/project identity, so every
+    // few rotations the identity is re-minted as well. Without this the
+    // rotation churned tunnels forever while the identity that the gateway
+    // actually meters stayed the same - the reset was half done.
+    const mintEvery = Math.max(
+      2,
+      Number(env("RELAY_MINT_EVERY_ROTATIONS") ?? 3) || 3,
+    )
+    if (keepRotatingTicks % mintEvery === 0) {
+      if (identityMintInFlight) return // one mint at a time
+      lastKeepMintAt = Date.now()
+      logActivity(
+        `[${new Date().toISOString()}] KEEP-MINT a fresh identity: ${keepRotatingTicks} rotations since the last one - minting a new session/project pair (the quota is metered per identity too, not only per exit IP)`,
+      )
+      void mintIdentity("keep-rotating")
+        .then((r) => {
+          logActivity(
+            `[${new Date().toISOString()}] KEEP-MINT ${r.ok ? "landed: the identity changed" : "did not change the identity"}${r.note ? ` (${r.note.slice(0, 120)})` : ""}`,
+          )
+        })
+        .catch(() => {})
+      return
+    }
+    // A rotation already in flight: let it land (they are serialized anyway).
+    if (pendingRotations.size > 0) return
+    const owned = egressLegs().filter((l) => l.owned && l.slot !== null)
+    if (owned.length === 0) return
+    // The leg rotated longest ago - a round robin, so every tunnel of this
+    // instance keeps moving instead of one slot taking the whole storm.
+    const next = owned.reduce((a, b) =>
+      (legRepairedAt.get(a.name) ?? 0) <= (legRepairedAt.get(b.name) ?? 0) ? a : b,
+    )
+    logActivity(
+      `[${new Date().toISOString()}] KEEP-ROTATING the ${next.name} bucket: the window is still empty - re-registering it (a new account, a new exit IP, a new bucket)`,
+    )
+    droughtRotations++
+    nextDroughtRotationAt = Date.now() + drainBackoffMs(droughtRotations)
+    void rotateLeg(next.name, "keep-rotating").catch(() => {})
+  }
+  keepRotatingTimer = setInterval(tick, every)
+  slot[KEEP_ROTATING_SLOT] = keepRotatingTimer
+  unrefTimer(keepRotatingTimer)
+}
+
 // Proactive tunnel watchdog: probe the WARP egress every few minutes and
 // repair it from a cold start if it is down - independent of traffic, so
 // "start at any point works automatically". Cheap when healthy (probe
@@ -3965,6 +4409,14 @@ function readModelPin(): string {
 // watching the tunnel, otherwise the tunnel silently stops being repaired
 // after the first restart.
 function startWatchdog(): void {
+  // The keep-rotating loop is a separate concern (it lives and dies with the
+  // quota drought), and it must run even when the tunnel watchdog is disabled
+  // - so it is started here, above the early return.
+  startKeepRotating()
+  // ...and the hunter works the opposite way: it keeps the legs that are NOT
+  // serving verified, so a drained backup is replaced before the request that
+  // would have discovered it.
+  startLegHunt()
   if (watchdogTimer) return
   if (env("RELAY_WATCHDOG") === "0") return
   // Take over the timer a previous build of this plugin left behind, so a

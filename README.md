@@ -329,6 +329,31 @@ What is verified working through that endpoint:
 Both paths work: `/v1/...` (what every SDK appends to a base URL) and
 `/openai/v1/...`.
 
+### Keep it up with no sajilo window open (Windows)
+
+An app cannot start a process on your machine, so it cannot ask for the relay
+to be started. The Windows build therefore ships a host that keeps the port
+served, so the endpoint is simply always there:
+
+| piece | what it does |
+|---|---|
+| `bin\relay-host.ps1` | watches `127.0.0.1:43915/relay-health` every 10 s; the moment nothing answers, runs `sajilo relay` and restarts it if it exits |
+| `HKCU\...\CurrentVersion\Run` → `SajiloRelayHost` | starts that host hidden at logon (`powershell -WindowStyle Hidden -File ...`) |
+| `state\relay-host.lock` | one host only; a stale lock from a dead pid is taken over |
+
+The host never fights a running instance: while a sajilo CLI window owns the
+port it only watches. When that window closes, the standalone relay is serving
+again within a few seconds, and `state\relay-host.log` records each transition.
+Inherited `SAJILO_RELAY_PROXY*` variables are cleared first, so a host started
+from a sajilo shell still derives its legs from `state\tunnels.env`.
+
+It is PowerShell rather than a `.vbs` on purpose: Windows 11 26xxx no longer
+runs VBScript startup items, and it fails silently - the host simply never
+starts after a logon.
+
+To stop it for good, delete the `SajiloRelayHost` value from the Run key and
+end the `relay-host.ps1` process; `sajilo relay` keeps working on its own.
+
 ### JSON mode for programs, not chats
 
 A caller that sends `response_format` is an API, not a conversation: it does
@@ -494,7 +519,18 @@ What the manager (`bin/tunnels.ps1`) refuses to let happen:
 - **one exit IP per tunnel** - Cloudflare sometimes hands the same address to
   two registrations in the same colo, so the address is *measured*: a tunnel
   that lands on an address another tunnel already has is re-registered until
-  it has one of its own.
+  it has one of its own;
+- **the transport that actually carries traffic** - a tunnel rides **HTTP/2
+  over TCP** (`usque ... --http2`), not QUIC. On a machine whose traffic
+  already goes through a full-tunnel WARP client, or on a network that drops
+  UDP 443, QUIC sits at `failed to dial connect-ip: timeout: no recent
+  network activity` while TCP 443 to the same address answers fine. The exit
+  IP is still the slot's own, so it is still a bucket of its own.
+
+`usque` also has to reach Cloudflare *itself*: an inherited `HTTPS_PROXY`
+would send its own connection through the tunnel it is supposed to replace
+(and the endpoint's certificate then fails to pin). The manager clears those
+variables before it starts a slot.
 
 The ports are **claimed**, not guessed: a claim file per port says which
 instance owns it, and a claim whose owner is dead can be taken over. The
@@ -604,9 +640,44 @@ REFILL the alt bucket: a new exit IP is back in the ladder
 RESERVE the alt bucket: it is the freshest one now, and it is back in reserve
 ```
 
-The gateway's own clock says how long a drained bucket stays quarantined, so
-the relay stops using a leg exactly as long as the gateway says that bucket
-is empty.
+The gateway's own clock says how long a drained bucket stays quarantined, and
+the relay stops using a leg for at least that long. It also waits *longer* each
+time the same leg comes back drained: 30 s, 2 min, 8 min, then the 30 min
+ceiling. Any 200 through the leg puts it back at the bottom. Without that,
+a window that is shared by every bucket turns one empty allowance into a storm
+of rotations (measured Nov 21: 281 429s in 15 minutes) - and every rotation is
+a new exit IP that the gateway rate-limits.
+
+The clock itself is read from **both** places the gateway puts it: the
+`Retry-After` header, and the prose in the 429 body
+(`... the window refills in 24385s`). The free pool usually sends only the
+body. Reading the header alone made every leg look like "no clock at all", so
+the relay could not tell a per-bucket drain from an account-wide empty window.
+
+### An empty window: rotate, then slow down
+
+A drained bucket is answered with **another bucket**, not with the gateway's
+clock: the tunnels keep being re-registered (a new anonymous WARP account on a
+new exit IP is a new bucket) while one request is held. `SAJILO_RELAY_KEEP_ROTATING=0`
+restores the wait-it-out behaviour.
+
+Rotation is only worth what it buys, though. The background loop puts a
+**widening gap** between rotations while nothing serves - 30 s, 2 min, 8 min,
+then the 30 min ceiling - and starts over the moment a request gets a 200.
+Nov 21 is why: every bucket reported the same refill second (a window shared
+account-wide), and rotating every ten seconds produced 281 429s in 15 minutes
+without a single serve. The relay says the shared window out loud once
+(`SPIN 429 ... every bucket reports the SAME refill time`) and lets the gap
+grow instead of hammering.
+
+### A spare is proven, not assumed
+
+`/relay-health` reports each leg's last real completion (`hunt[]`), not just
+whether its tunnel carries traffic. A trace probe proves connectivity; only a
+completion proves the **bucket** has room - the gateway publishes no remaining
+quota. So the hunter spends one 1-token completion per tick, round robin, and
+re-registers a leg that answers 429 before a caller ever hits it: 12 requests
+per six-hour window, not 288. `SAJILO_RELAY_HUNT_MS=0` turns it off.
 
 ### A wedged leg repairs itself
 
@@ -683,6 +754,37 @@ SAJILO_RELAY_BIND=0.0.0.0 SAJILO_RELAY_TOKEN=$(openssl rand -hex 16) sajilo rela
 
 A token is **required** for anything but loopback - the relay spends the
 account's free quota, and the relay refuses to bind without one.
+
+### Over a tunnel (public hostname)
+
+`relay.sajilokhata.app` is a Cloudflare Tunnel pointed at the loopback relay, so
+a client anywhere reaches it over HTTPS with no open port:
+
+```
+https://relay.sajilokhata.app/openai/v1        # OpenAI-shaped, same as local
+```
+
+The relay itself does not change: it stays on `127.0.0.1:43915` and stays open
+(`auth=open`), so every local client keeps working exactly as before. What is
+public is the hostname, not the port - and **anyone who has that hostname can
+spend the account's free quota**, because this edge carries no token. Set
+`SAJILO_RELAY_TOKEN` if that ever needs closing; the relay then writes the key
+into its own provider config, so local clients keep working.
+
+`/relay-health` is refused at the edge: it lists the leg ports and the pid.
+
+| file | what it is |
+|---|---|
+| `bin\relay-tunnel.yml` | tunnel `sajilo-relay`: `relay.sajilokhata.app` -> `http://127.0.0.1:43915`, `/relay-health` -> 404 |
+| `bin\relay-tunnel-host.ps1` | keeps the connector up; log in `state\relay-tunnel.log`, one instance via `state\relay-tunnel.lock` |
+
+Made with `cloudflared tunnel create sajilo-relay` and `cloudflared tunnel route
+dns sajilo-relay relay.sajilokhata.app`, which needs the `cert.pem` that
+`cloudflared tunnel login` writes. The connector starts at logon from
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`SajiloRelayTunnel`).
+
+This network blocks outbound QUIC, so the connector falls back to HTTP/2 - that
+is the `degraded transport` line in its log, not a failure.
 
 ### What does not work
 
@@ -963,6 +1065,13 @@ file.
 | `SAJILO_RELAY_MAX_RESETS` | a safety valve on the resets per request; `0` = unlimited, the ceiling above is the only limit (default 0) |
 | `SAJILO_RELAY_WAIT_MAX_SECONDS` | the longest refill the relay waits out instead of resetting the identity (default 45) |
 | `SAJILO_RELAY_LONG_WAIT_MAX_SECONDS` | the longest single wait the relay will hold a request for, once a reset has failed to bring the window back (default 600) |
+| `SAJILO_RELAY_KEEP_ROTATING=0` | turn OFF the keep-rotating rule: instead of re-registering the tunnels until one serves, wait out the gateway's refill clock. On by default - a "shared" refill time and a multi-hour `Retry-After` both keep the rotation going |
+| `SAJILO_RELAY_KEEP_ROTATING_MS` | how often the background loop re-registers a tunnel while the free window is empty (default 20000; only one rotation runs at a time) |
+| `SAJILO_RELAY_KEEP_ROTATING_HOLD_SECONDS` | how long ONE request is held while keep-rotating (default 45). The rotation continues in the background, so a long hold only parks the caller - it is what produced the harness's `ECONNRESET` at the old 240 s ceiling |
+| `SAJILO_RELAY_MINT_EVERY_ROTATIONS` | how many background tunnel rotations run per identity re-mint while the window is empty (default 3; the mint is the slow half of a reset - a real opencode run) |
+| `SAJILO_RELAY_BUSY_RETRY_SECONDS` | the `Retry-After` sent with the retryable 503 while keep-rotating is on (default 5 - the caller comes straight back instead of sitting out the gateway's whole window) |
+| `SAJILO_RELAY_HUNT_MS` | how often the background hunter verifies ONE leg with a real 1-token completion, round robin (default 300000 = 5 min, so every leg is proven every ~20 min). `0` turns it off |
+| `SAJILO_RELAY_HUNT_MODEL` | the model a hunt probe asks for (default `deepseek-v4.1-flash-free`) |
 | `SAJILO_RELAY_RESET_COOLDOWN_MS` | how long the relay waits before starting a NEW reset (a storm of 429s shares one reset) (default 20000) |
 | `SAJILO_RELAY_AUTOMINT=0` | disable the automatic identity rotation |
 | `SAJILO_RELAY_EGRESS_ROTATE=0` | the reset refreshes the credential but does not touch the egress |

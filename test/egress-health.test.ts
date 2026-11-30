@@ -76,3 +76,63 @@ describe("what counts as a dead working leg", () => {
     expect(relay.legAnswered({ ok: false, error: "no ip/warp in the trace answer" })).toBe(false)
   })
 })
+
+// The free pool puts its clock in the BODY, not in a Retry-After header. On
+// Nov 21 that meant the relay saw "no clock" from every leg, so the shared-
+// window test never fired and it rotated against a window rotation cannot
+// move. Reading the prose is what makes the drought visible.
+describe("the refill clock the gateway writes in the body", () => {
+  test("the real Nov 21 line is read", () => {
+    const body =
+      '{"error":{"message":"FreeUsageLimitError: Free usage limit reached for this model. (the window refills in 24385s)","type":"FreeUsageLimitError"}}'
+    expect(relay.refillSecondsFromBody(body)).toBe(24385)
+  })
+
+  test("seconds of either spelling are accepted", () => {
+    expect(relay.refillSecondsFromBody("the window refills in 30s")).toBe(30)
+    expect(relay.refillSecondsFromBody("the window refill in 2 seconds")).toBe(2)
+  })
+
+  test("a body with no clock is zero, not NaN", () => {
+    expect(relay.refillSecondsFromBody("")).toBe(0)
+    expect(relay.refillSecondsFromBody("Free usage limit reached")).toBe(0)
+    expect(relay.refillSecondsFromBody("refills in soon")).toBe(0)
+  })
+})
+
+// A shared window means every rotation lands on another drained bucket. The
+// wait has to grow, or one empty window becomes hundreds of 429s.
+describe("how long a drained bucket is left alone", () => {
+  test("it doubles from 30 s and stops at 30 min", () => {
+    expect(relay.drainBackoffMs(1)).toBe(30_000)
+    expect(relay.drainBackoffMs(2)).toBe(2 * MIN)
+    expect(relay.drainBackoffMs(3)).toBe(8 * MIN)
+    expect(relay.drainBackoffMs(4)).toBe(30 * MIN)
+    expect(relay.drainBackoffMs(99)).toBe(30 * MIN)
+  })
+
+  test("the first strike is never shorter than the old floor", () => {
+    expect(relay.drainBackoffMs(0)).toBe(30_000)
+  })
+})
+
+// "" used to become slot 0 (Number("") === 0), so a repair rotated the shared
+// python shim's "tunnel" - a different process's socket.
+describe("which slot a leg owns", () => {
+  test("an empty or missing value owns nothing", () => {
+    expect(relay.ownedSlot(undefined)).toBe(null)
+    expect(relay.ownedSlot("")).toBe(null)
+    expect(relay.ownedSlot("   ")).toBe(null)
+  })
+
+  test("a real number is the slot", () => {
+    expect(relay.ownedSlot("0")).toBe(0)
+    expect(relay.ownedSlot(" 3 ")).toBe(3)
+  })
+
+  test("anything that is not a number owns nothing", () => {
+    expect(relay.ownedSlot("alt")).toBe(null)
+    expect(relay.ownedSlot("NaN")).toBe(null)
+    expect(relay.ownedSlot("Infinity")).toBe(null)
+  })
+})

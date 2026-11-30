@@ -174,6 +174,19 @@ REM different quota bucket, which is what the ladder climbs to. Bun < 1.4
 REM ignores NO_PROXY, so this is the only way out of the tunnel on Windows.
 REM The relay starts the shim itself if it is not running yet.
 if "%SAJILO_RELAY_DIRECT_PROXY%"=="" set "SAJILO_RELAY_DIRECT_PROXY=http://127.0.0.1:40001"
+REM How hard the relay works a drained window before it answers anything.
+REM A full rotation cycle is one tunnel every KEEP_ROTATING_MS, and every
+REM third tick is an identity mint instead of a rotation, so four tunnels
+REM need ~60 s at 10 s. The hold must outlast one full cycle, or the request
+REM stops halfway through the churn and the caller sees an error - which is
+REM the thing this pair exists to prevent. 120 s keeps the socket well under
+REM Bun's 255 s idle cap.
+if "%SAJILO_RELAY_KEEP_ROTATING_MS%"=="" set "SAJILO_RELAY_KEEP_ROTATING_MS=10000"
+if not defined SAJILO_RELAY_KEEP_ROTATING_HOLD_SECONDS set "SAJILO_RELAY_KEEP_ROTATING_HOLD_SECONDS=120"
+REM The background hunter: one leg is re-verified with a real 1-token request
+REM per tick, round robin, so every backup is proven serving every ~20 min.
+REM Set it to 0 to turn the hunting off.
+if not defined SAJILO_RELAY_HUNT_MS set "SAJILO_RELAY_HUNT_MS=300000"
 REM What the relay will actually use, written down so `sajilo doctor` (which
 REM runs in a plain shell, with none of this env) can report the real legs
 REM instead of guessing.
@@ -186,6 +199,9 @@ REM instead of guessing.
   echo SAJILO_RELAY_PROXY_ALT_SLOTS=%SAJILO_RELAY_PROXY_ALT_SLOTS%
   echo SAJILO_RELAY_PROXY_RESERVE=%SAJILO_RELAY_PROXY_RESERVE%
   echo SAJILO_RELAY_PROXY_RESERVE_SLOT=%SAJILO_RELAY_PROXY_RESERVE_SLOT%
+  echo SAJILO_RELAY_KEEP_ROTATING_MS=%SAJILO_RELAY_KEEP_ROTATING_MS%
+  echo SAJILO_RELAY_KEEP_ROTATING_HOLD_SECONDS=%SAJILO_RELAY_KEEP_ROTATING_HOLD_SECONDS%
+echo SAJILO_RELAY_HUNT_MS=%SAJILO_RELAY_HUNT_MS%
   echo SAJILO_RELAY_DIRECT_PROXY=%SAJILO_RELAY_DIRECT_PROXY%
 )
 set "OPENCODE_RELAY_PROXY="
