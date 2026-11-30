@@ -298,8 +298,15 @@ function Stop-SlotProcess($paths) {
 function Start-SlotProcess($paths) {
   Clear-ProxyEnv
   try {
+    # HTTP/2 over TCP, not QUIC. On a machine whose traffic already goes
+    # through the WARP client (a full-tunnel adapter owns the stack), packets
+    # to the MASQUE endpoint over UDP 443 never come back: usque sits at
+    # "failed to dial connect-ip: timeout: no recent network activity" while
+    # TCP 443 to the same address answers fine. Some networks drop UDP 443
+    # outright. HTTP/2 uses the path that works and still lands on a WARP
+    # identity of its own, so a slot still gets a bucket of its own.
     $proc = Start-Process -FilePath $Usque -ArgumentList @(
-      "-c", $paths.Config, "http-proxy", "-b", "127.0.0.1", "-p", "$($paths.Port)"
+      "-c", $paths.Config, "http-proxy", "--http2", "-b", "127.0.0.1", "-p", "$($paths.Port)"
     ) -WindowStyle Hidden -PassThru -RedirectStandardOutput $paths.Log -RedirectStandardError $paths.LogErr
   } catch {
     Say "slot $($paths.Slot): could not start usque: $($_.Exception.Message)"
